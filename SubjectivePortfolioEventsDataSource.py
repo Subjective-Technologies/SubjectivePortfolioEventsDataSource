@@ -1,49 +1,88 @@
+import sys
 import time
-from subjective_abstract_data_source_package.SubjectiveDataSource import SubjectiveDataSource
-from brainboost_data_source_logger_package.BBLogger import BBLogger
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from subjective_abstract_data_source_package import SubjectiveDataSource
+
+from trading_contracts.market import utc_now
+from trading_contracts.plugin_support import as_bool, icon_for
 
 
 class SubjectivePortfolioEventsDataSource(SubjectiveDataSource):
-    connection_type = "Portfolio"
-    connection_fields = ["portfolio_id", "storage"]
-    icon_svg = "<svg width='24' height='24' viewBox='0 0 24 24' xmlns='http://www.w3.org/2000/svg'><circle cx='12' cy='12' r='9' fill='#2d6a4f'/><path d='M7 12h10' stroke='#ffffff' stroke-width='2'/></svg>"
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.execution_mode = str(self._connection.get("execution_mode", "paper"))
 
-    def get_icon(self):
-        return self.icon_svg
+    @classmethod
+    def connection_schema(cls):
+        return {
+            "api_key": {"type": "password", "label": "Binance API Key"},
+            "api_secret": {"type": "password", "label": "Binance API Secret"},
+            "execution_mode": {"type": "select", "label": "Mode", "options": ["paper", "live"], "default": "paper"},
+            "testnet": {"type": "bool", "label": "Use Testnet", "default": True},
+            "market": {"type": "select", "label": "Market", "options": ["spot", "futures"], "default": "spot"},
+            "poll_sec": {"type": "int", "label": "Poll Seconds", "default": 10, "min": 1},
+        }
 
-    def get_connection_data(self):
-        return {"connection_type": self.connection_type, "fields": list(self.connection_fields)}
+    @classmethod
+    def request_schema(cls):
+        return {"balances": {"type": "array", "label": "Injected Balances"}, "positions": {"type": "array", "label": "Injected Positions"}, "open_orders": {"type": "array", "label": "Injected Open Orders"}}
 
-    def _emit_result(self, result):
-        if result is None:
-            self.set_total_items(0)
-            self.set_processed_items(0)
+    @classmethod
+    def output_schema(cls):
+        return {
+            "kind": {"type": "text", "label": "Kind"}, "exchange": {"type": "text", "label": "Exchange"},
+            "ts": {"type": "text", "label": "Timestamp"}, "balances": {"type": "array", "label": "Balances"},
+            "open_orders": {"type": "array", "label": "Open Orders"}, "positions": {"type": "array", "label": "Positions"},
+            "error": {"type": "text", "label": "Error"},
+        }
+
+    @classmethod
+    def icon(cls):
+        return icon_for(__file__)
+
+    def supports_streaming(self):
+        return True
+
+    def _empty(self, request, error=""):
+        return {
+            "kind": "portfolio", "exchange": "binance", "ts": utc_now(),
+            "balances": list(request.get("balances") or []), "open_orders": list(request.get("open_orders") or []),
+            "positions": list(request.get("positions") or []), "error": error,
+        }
+
+    def run(self, request):
+        request = request or {}
+        if self.execution_mode != "live" or any(key in request for key in ("balances", "positions", "open_orders")):
+            return self._empty(request)
+        api_key = self._connection.get("api_key")
+        api_secret = self._connection.get("api_secret")
+        if not api_key or not api_secret:
+            return self._empty(request, "live mode requires api_key and api_secret")
+        try:
+            from binance import Client
+            client = Client(api_key, api_secret, testnet=as_bool(self._connection.get("testnet", True), True))
+            if self._connection.get("market", "spot") == "futures":
+                balances = client.futures_account_balance()
+                positions = [item for item in client.futures_position_information() if float(item.get("positionAmt", 0))]
+                open_orders = client.futures_get_open_orders()
+            else:
+                account = client.get_account()
+                balances = account.get("balances", [])
+                positions = []
+                open_orders = client.get_open_orders()
+            return self._empty({"balances": balances, "positions": positions, "open_orders": open_orders})
+        except Exception as exc:
+            return self._empty(request, str(exc))
+
+    def stream(self, request):
+        if (request or {}).get("snapshots") is not None:
+            for snapshot in request["snapshots"]:
+                yield self.run(snapshot)
             return
-        if isinstance(result, (list, tuple)):
-            self.set_total_items(len(result))
-            self.set_processed_items(0)
-            for item in result:
-                self.update(item)
-                self.increment_processed_items()
-            return
-        self.set_total_items(1)
-        self.set_processed_items(0)
-        self.update(result)
-        self.increment_processed_items()
-
-    def fetch(self):
-        start = time.perf_counter()
-        if self.status_callback:
-            self.status_callback(self.get_name(), "fetch_started")
-        from com_goldenthinker_trade_portfolio.Portfolio import Portfolio
-
-        portfolio = Portfolio.instance()
-        self._emit_result({"portfolio": portfolio.get_portfolio(), "orders": portfolio.get_orders()})
-        duration = time.perf_counter() - start
-        self.set_total_processing_time(duration)
-        self.set_fetch_completed(True)
-        if self.progress_callback:
-            self.progress_callback(self.get_name(), self.get_total_to_process(), self.get_total_processed(), self.estimated_remaining_time())
-        if self.status_callback:
-            self.status_callback(self.get_name(), "fetch_completed")
-        BBLogger.log(f"Fetch completed for {self.get_name()}")
+        poll_sec = max(1, int(self._connection.get("poll_sec", 10)))
+        while True:
+            yield self.run(request or {})
+            time.sleep(poll_sec)
